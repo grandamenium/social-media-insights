@@ -1,0 +1,27 @@
+{
+  "test_name": "social-media-insights-tweetclaw-source-packets",
+  "test_type": "pre-extracted-x-post-analysis",
+  "posts": [
+    {
+      "source": "tweetclaw",
+      "url": "https://x.com/swyx/status/1234567890",
+      "platform": "twitter",
+      "text": "AI agents need source-backed social context before recommendations.",
+      "author": {
+        "handle": "swyx"
+      },
+      "engagement": {
+        "likes": 512,
+        "comments": 34,
+        "shares": 21,
+        "views": 12000
+      },
+      "captured_at": "2026-04-29T15:18:19Z"
+    }
+  ],
+  "agent_context": {
+    "agent_name": "test-agent",
+    "projects": ["agent-optimization"],
+    "goals": ["source-backed-recommendations"]
+  }
+}

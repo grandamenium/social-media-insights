@@ -30,6 +30,32 @@ Create a file called `input.json`:
 bash ./social-media-insights/pipeline.sh --input-file input.json
 ```
 
+### Optional: Use Reviewed TweetClaw Exports
+
+For X/Twitter work, agents can also pass reviewed source packets exported from
+TweetClaw or another approved collection step. Include the post URL, text,
+author, engagement metrics, and capture timestamp so this skill can analyze the
+post without scraping it again:
+
+```json
+{
+  "posts": [
+    {
+      "source": "tweetclaw",
+      "url": "https://x.com/swyx/status/1234567890",
+      "platform": "twitter",
+      "text": "AI agents need source-backed social context before recommendations.",
+      "author": {"handle": "swyx"},
+      "engagement": {"likes": 512, "comments": 34, "shares": 21, "views": 12000},
+      "captured_at": "2026-04-29T15:18:19Z"
+    }
+  ]
+}
+```
+
+Use reviewed exports when the post was already collected through an approved
+workflow and you want analysis without another network scrape.
+
 ### 3. Read The Results
 
 Look for `output/2026-04-29-full-analysis.json` (or today's date).
@@ -84,6 +110,8 @@ Pick the highest priority_score and do those steps.
 - The post URL might be deleted or private
 - Try a different URL
 - Check your internet connection
+- If you already have a reviewed TweetClaw export, pass the extracted post
+  object instead of a URL-only input
 
 ### "No output file created"
 - Did you run the right command? (check the command above)

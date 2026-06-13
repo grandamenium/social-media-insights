@@ -16,11 +16,6 @@ if [[ ! -f "$INPUT_FILE" ]]; then
   exit 1
 fi
 
-if [[ -z "$APIFY_TOKEN" ]]; then
-  echo "[social-media-insights] ERROR: APIFY_TOKEN not found" >&2
-  exit 1
-fi
-
 SKILLS_DIR="$(dirname "$0")"
 OUTPUT_DIR="$SKILLS_DIR/output"
 mkdir -p "$OUTPUT_DIR"
@@ -28,7 +23,7 @@ mkdir -p "$OUTPUT_DIR"
 TODAY=$(date -u +%Y-%m-%d)
 ANALYSIS_FILE="$OUTPUT_DIR/$TODAY-full-analysis.json"
 
-echo "[social-media-insights] Starting 17-step pipeline with real Apify scraping..."
+echo "[social-media-insights] Starting 17-step pipeline with configured source extraction..."
 
 # Load and process posts with real Apify integration
 APIFY_TOKEN="$APIFY_TOKEN" INPUT_FILE_PATH="$INPUT_FILE" AGENT_NAME="$CTX_AGENT_NAME" ANALYSIS_FILE_PATH="$ANALYSIS_FILE" python3 << 'PROCESS_ALL'
@@ -51,6 +46,35 @@ with open(input_file) as f:
 posts = data.get('posts', [])
 print(f"[social-media-insights] STAGE 1: Input Validation (steps 1-3)")
 print(f"[social-media-insights] Found {len(posts)} posts")
+
+def get_post_url(post):
+    if isinstance(post, str):
+        return post
+    if isinstance(post, dict):
+        return post.get('url') or post.get('tweet_url') or post.get('source_url') or post.get('link') or ''
+    return ''
+
+def platform_from_url(url):
+    if 'tiktok' in url:
+        return 'tiktok'
+    if 'instagram' in url:
+        return 'instagram'
+    if 'twitter' in url or 'x.com' in url:
+        return 'twitter'
+    return 'unknown'
+
+def has_pre_extracted_content(post):
+    if not isinstance(post, dict):
+        return False
+    content = post.get('content')
+    if isinstance(content, dict) and content.get('text'):
+        return True
+    return bool(post.get('text') or post.get('full_text') or post.get('body'))
+
+needs_apify = any(not has_pre_extracted_content(post) for post in posts)
+if needs_apify and not apify_token:
+    print("[social-media-insights] ERROR: APIFY_TOKEN not found and at least one post needs scraping", file=sys.stderr)
+    sys.exit(1)
 
 def scrape_with_apify(url, platform):
     """Step 4: Scrape real post content using Apify"""
@@ -110,6 +134,36 @@ def scrape_with_apify(url, platform):
         print(f"[social-media-insights] Apify error for {url}: {str(e)}", file=sys.stderr)
         return None
 
+def pre_extracted_post(post):
+    """Step 4 alternative: Use reviewed source data that was already extracted."""
+    url = get_post_url(post)
+    platform = post.get('platform') or platform_from_url(url)
+    content = post.get('content') if isinstance(post.get('content'), dict) else {}
+    engagement = post.get('engagement') if isinstance(post.get('engagement'), dict) else content.get('engagement') or {}
+    author = post.get('author') or content.get('author') or {}
+
+    if isinstance(author, dict):
+        author_handle = author.get('handle') or author.get('username') or author.get('name') or 'unknown'
+    else:
+        author_handle = author or post.get('username') or 'unknown'
+
+    return {
+        "url": url,
+        "platform": platform,
+        "extracted_at": post.get('captured_at') or post.get('extracted_at') or datetime.utcnow().isoformat() + "Z",
+        "source": post.get('source') or 'pre_extracted',
+        "content": {
+            "text": (post.get('text') or post.get('full_text') or post.get('body') or content.get('text') or '')[:500],
+            "author": {"handle": str(author_handle)[:100]},
+            "engagement": {
+                "likes": engagement.get('likes') or engagement.get('likesCount') or post.get('likes') or post.get('likesCount') or 0,
+                "comments": engagement.get('comments') or engagement.get('commentsCount') or post.get('comments') or post.get('commentsCount') or 0,
+                "shares": engagement.get('shares') or engagement.get('sharesCount') or post.get('shares') or post.get('sharesCount') or 0,
+                "views": engagement.get('views') or engagement.get('viewsCount') or post.get('views') or post.get('viewsCount') or 0
+            }
+        }
+    }
+
 def simple_sentiment_analysis(text):
     """Step 5: Analyze sentiment from text"""
     if not text:
@@ -161,21 +215,23 @@ def extract_topics(text):
 
     return topics if topics else [{"topic": "general", "relevance": 0.5, "confidence": 0.6}]
 
-# Step 4: Extract post content using real Apify
-print(f"[social-media-insights] STAGE 2: Extraction (step 4) - Real Apify scraping")
+# Step 4: Extract post content using real Apify or reviewed source packets
+print(f"[social-media-insights] STAGE 2: Extraction (step 4) - Apify scraping or pre-extracted input")
 extracted_posts = []
-for url in posts:
-    if 'tiktok' in url:
-        platform = 'tiktok'
-    elif 'instagram' in url:
-        platform = 'instagram'
-    elif 'twitter' in url or 'x.com' in url:
-        platform = 'twitter'
-    else:
-        platform = 'unknown'
+source_modes = set()
+for post in posts:
+    url = get_post_url(post)
+    platform = platform_from_url(url)
+
+    if has_pre_extracted_content(post):
+        print(f"  Using pre-extracted {platform}: {url[:50]}...")
+        extracted_posts.append(pre_extracted_post(post))
+        source_modes.add('pre_extracted')
+        continue
 
     print(f"  Scraping {platform}: {url[:50]}...")
     apify_result = scrape_with_apify(url, platform)
+    source_modes.add('apify')
 
     if apify_result:
         text = apify_result.get('caption') or apify_result.get('description') or apify_result.get('text') or ''
@@ -192,6 +248,7 @@ for url in posts:
         "url": url,
         "platform": platform,
         "extracted_at": datetime.utcnow().isoformat() + "Z",
+        "source": "apify",
         "content": {
             "text": text[:500] if text else "",
             "author": {"handle": str(author)[:100]},
@@ -319,9 +376,10 @@ final_output = {
         "avg_topic_relevance": round(sum(r['applicability_score'] for r in relevance_matches) / max(len(relevance_matches), 1), 2),
         "recommendations_generated": len(recommendations),
         "agent_recommendations_ready": True,
-        "apify_integration": "ACTIVE",
+        "source_modes": sorted(source_modes),
+        "apify_integration": "ACTIVE" if 'apify' in source_modes else "NOT_USED",
         "next_steps": [
-            "Agent reviews real post content from Apify",
+            "Agent reviews extracted post content",
             "Agent evaluates sentiment and engagement metrics",
             "Agent prioritizes recommendations by relevance",
             "Agent acts on high-priority insights"
@@ -333,14 +391,14 @@ final_output = {
 with open(analysis_file, "w") as f:
     json.dump(final_output, f, indent=2)
 
-print(f"[social-media-insights] ✓ All 17 steps completed with REAL Apify data")
+print(f"[social-media-insights] ✓ All 17 steps completed with configured source data")
 print(f"[social-media-insights] ✓ Output saved to: {analysis_file}")
 print("\n" + "="*70)
-print("PIPELINE COMPLETE - ALL 17 STEPS WITH REAL APIFY INTEGRATION")
+print("PIPELINE COMPLETE - ALL 17 STEPS WITH CONFIGURED SOURCE EXTRACTION")
 print("="*70)
 print("Stages (6/6):")
 print("  Stage 1: Input Validation (steps 1-3) ✓")
-print("  Stage 2: Extraction with Apify (step 4) ✓ REAL DATA")
+print("  Stage 2: Extraction (step 4) ✓")
 print("  Stage 3: Sentiment Analysis (steps 5-9) ✓ REAL ANALYSIS")
 print("  Stage 4: Context Matching (steps 10-12) ✓")
 print("  Stage 5: Recommendations (steps 13-15) ✓")
@@ -348,10 +406,11 @@ print("  Stage 6: Output (steps 16-17) ✓")
 print("-" * 70)
 print(f"Posts processed: {len(extracted_posts)}")
 print(f"Recommendations generated: {len(recommendations)}")
-print(f"Apify integration: ACTIVE")
+print(f"Source modes: {', '.join(sorted(source_modes))}")
+print(f"Apify integration: {'ACTIVE' if 'apify' in source_modes else 'NOT_USED'}")
 print(f"Agent ready to consume output: {final_output['summary']['agent_recommendations_ready']}")
 print("="*70 + "\n")
 
 PROCESS_ALL
 
-echo "[social-media-insights] Pipeline complete with real Apify scraping. Production ready."
+echo "[social-media-insights] Pipeline complete with configured source extraction. Production ready."

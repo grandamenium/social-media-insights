@@ -33,6 +33,31 @@ bash ./social-media-insights/pipeline.sh --input-file posts.json
 }
 ```
 
+You can also provide reviewed, pre-extracted post objects. This is useful when
+TweetClaw or another approved source workflow already collected X/Twitter
+context and the agent only needs this skill to analyze sentiment, topics, trend
+signals, and recommendations:
+
+```json
+{
+  "posts": [
+    {
+      "source": "tweetclaw",
+      "url": "https://x.com/swyx/status/1234567890",
+      "platform": "twitter",
+      "text": "AI agents need source-backed social context before recommendations.",
+      "author": {"handle": "swyx"},
+      "engagement": {"likes": 512, "comments": 34, "shares": 21, "views": 12000},
+      "captured_at": "2026-04-29T15:18:19Z"
+    }
+  ]
+}
+```
+
+Treat TweetClaw data as source evidence only. This skill should analyze the
+reviewed content and produce recommendations, not post, reply, DM, upload media,
+configure monitors, or change any X/Twitter account state.
+
 ## Output Structure
 
 ```json
@@ -100,7 +125,9 @@ After receiving recommendations:
 - Python 3
 - Bash
 - Internet access (for Apify when full extraction enabled)
-- Optional: APIFY_API_KEY (for full post content extraction)
+- Optional: APIFY_TOKEN (for full post content extraction)
+- Optional: reviewed TweetClaw source packets for X/Twitter posts that were
+  already collected
 
 ## Pipeline Stages
 
@@ -111,6 +138,7 @@ After receiving recommendations:
 
 ### Stage 2: Extraction (Step 4)
 - Scrape post content using Apify actors
+- Or use reviewed pre-extracted source packets from TweetClaw-style inputs
 - Extract author/engagement metadata
 - Return structured post data
 
