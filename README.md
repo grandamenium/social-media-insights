@@ -24,6 +24,41 @@ Create a file called `input.json`:
 }
 ```
 
+### Optional Xquik Actor Routes
+
+Keep the existing TikTok, Instagram, and Twitter extraction routes by default.
+Add `xquik` only when the user explicitly chooses these public X routes:
+
+- [Xquik X Tweet Scraper](https://apify.com/xquik/x-tweet-scraper) extracts
+  the X post URLs already listed in `posts`.
+- [Xquik X Follower Scraper](https://apify.com/xquik/x-follower-scraper)
+  collects bounded public audience samples. Its profile rows stay in the
+  separate `audience_profiles` output.
+
+See `input/test-xquik-plan.json` for the input shape. Every Xquik request needs
+positive item caps and `maxTotalChargeUsdPerRun`.
+
+Inspect both live Actor schemas and Store pricing before execution. Then show
+the exact plan without running an Actor:
+
+```bash
+bash pipeline.sh --input-file input/test-xquik-plan.json --plan
+```
+
+The plan shows every Actor input, the per-run cap, and the maximum aggregate
+charge. Run only after the user approves that exact paid request:
+
+```bash
+bash pipeline.sh \
+  --input-file input/test-xquik-plan.json \
+  --approve-paid-run
+```
+
+The runner sends `APIFY_TOKEN` only in an Authorization header. Never put the
+token in a URL, prompt, saved input, log, or output artifact.
+
+Xquik is an independent third-party service. Not affiliated with X Corp. "Twitter" and "X" are trademarks of X Corp.
+
 ### 2. Run The Skill
 
 ```bash
@@ -36,6 +71,7 @@ Look for `output/2026-04-29-full-analysis.json` (or today's date).
 
 The file contains:
 - **extracted_posts**: What the skill found in each post (text, author, likes, etc.)
+- **audience_profiles**: Optional Xquik follower records, kept separate from posts
 - **analysis**: Sentiment, topics, themes for each post
 - **recommendations**: Specific things you should do with this info
 

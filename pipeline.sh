@@ -4,20 +4,48 @@ set -euo pipefail
 
 CTX_FRAMEWORK_ROOT="${CTX_FRAMEWORK_ROOT:-$(cd "$(dirname "$0")/../../../.." && pwd)}"
 CTX_AGENT_NAME="${CTX_AGENT_NAME:-test-agent}"
-APIFY_TOKEN="${APIFY_TOKEN:-$(cat ~/.config/ai-keys/apify 2>/dev/null || echo '')}"
+APIFY_TOKEN="${APIFY_TOKEN:-}"
 
-INPUT_FILE="${1:---input-file input/test-posts.json}"
-if [[ "$INPUT_FILE" == "--input-file" ]]; then
-  INPUT_FILE="$2"
-fi
+INPUT_FILE="input/test-posts.json"
+PLAN_ONLY=0
+PAID_RUN_APPROVED=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --input-file)
+      [[ $# -ge 2 ]] || {
+        echo "[social-media-insights] ERROR: --input-file needs a path" >&2
+        exit 1
+      }
+      INPUT_FILE="$2"
+      shift 2
+      ;;
+    --plan)
+      PLAN_ONLY=1
+      shift
+      ;;
+    --approve-paid-run)
+      PAID_RUN_APPROVED=1
+      shift
+      ;;
+    --help|-h)
+      echo "Usage: pipeline.sh [--input-file PATH] [--plan] [--approve-paid-run]"
+      exit 0
+      ;;
+    *)
+      if [[ "$1" != -* && "$INPUT_FILE" == "input/test-posts.json" ]]; then
+        INPUT_FILE="$1"
+        shift
+      else
+        echo "[social-media-insights] ERROR: Unknown argument: $1" >&2
+        exit 1
+      fi
+      ;;
+  esac
+done
 
 if [[ ! -f "$INPUT_FILE" ]]; then
   echo "[social-media-insights] ERROR: Input file not found: $INPUT_FILE" >&2
-  exit 1
-fi
-
-if [[ -z "$APIFY_TOKEN" ]]; then
-  echo "[social-media-insights] ERROR: APIFY_TOKEN not found" >&2
   exit 1
 fi
 
@@ -31,30 +59,95 @@ ANALYSIS_FILE="$OUTPUT_DIR/$TODAY-full-analysis.json"
 echo "[social-media-insights] Starting 17-step pipeline with real Apify scraping..."
 
 # Load and process posts with real Apify integration
-APIFY_TOKEN="$APIFY_TOKEN" INPUT_FILE_PATH="$INPUT_FILE" AGENT_NAME="$CTX_AGENT_NAME" ANALYSIS_FILE_PATH="$ANALYSIS_FILE" python3 << 'PROCESS_ALL'
+APIFY_TOKEN="$APIFY_TOKEN" \
+INPUT_FILE_PATH="$INPUT_FILE" \
+AGENT_NAME="$CTX_AGENT_NAME" \
+ANALYSIS_FILE_PATH="$ANALYSIS_FILE" \
+SKILLS_DIR_PATH="$SKILLS_DIR" \
+PLAN_ONLY="$PLAN_ONLY" \
+PAID_RUN_APPROVED="$PAID_RUN_APPROVED" \
+python3 << 'PROCESS_ALL'
 import json
 import os
 import sys
-import requests
 import re
-from datetime import datetime, timedelta
+from datetime import datetime
 
 input_file = os.environ['INPUT_FILE_PATH']
 agent_name = os.environ['AGENT_NAME']
 analysis_file = os.environ['ANALYSIS_FILE_PATH']
 apify_token = os.environ['APIFY_TOKEN']
+skills_dir = os.environ['SKILLS_DIR_PATH']
+plan_only = os.environ['PLAN_ONLY'] == '1'
+paid_run_approved = os.environ['PAID_RUN_APPROVED'] == '1'
+
+sys.path.insert(0, os.path.abspath(skills_dir))
+from xquik_actors import (  # noqa: E402
+    TWEET_ACTOR_URL,
+    XquikConfigError,
+    build_xquik_plan,
+    find_tweet_result,
+    normalize_tweet_result,
+    run_xquik_plan,
+)
 
 # Step 1-3: Input validation
 with open(input_file) as f:
     data = json.load(f)
 
 posts = data.get('posts', [])
+if not isinstance(posts, list) or any(not isinstance(url, str) for url in posts):
+    print("[social-media-insights] ERROR: posts must be an array of URL strings", file=sys.stderr)
+    sys.exit(1)
 print(f"[social-media-insights] STAGE 1: Input Validation (steps 1-3)")
 print(f"[social-media-insights] Found {len(posts)} posts")
+
+try:
+    xquik_plan = build_xquik_plan(posts, data.get('xquik'))
+except XquikConfigError as error:
+    print(f"[social-media-insights] ERROR: {error}", file=sys.stderr)
+    sys.exit(1)
+
+if xquik_plan['enabled']:
+    print("[social-media-insights] Xquik Actor plan:")
+    print(json.dumps(xquik_plan, indent=2))
+
+if plan_only:
+    if not xquik_plan['enabled']:
+        print("[social-media-insights] ERROR: No Xquik Actor routes are configured", file=sys.stderr)
+        sys.exit(1)
+    print("[social-media-insights] Plan only. No Actor was run.")
+    sys.exit(0)
+
+if xquik_plan['enabled'] and not paid_run_approved:
+    sys.stdout.flush()
+    print(
+        "[social-media-insights] ERROR: Review current schemas, pricing, inputs, "
+        "and caps. Re-run with --approve-paid-run only after explicit approval.",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+if not apify_token:
+    try:
+        with open(os.path.expanduser("~/.config/ai-keys/apify")) as token_file:
+            apify_token = token_file.read().strip()
+    except OSError:
+        pass
+
+if not apify_token:
+    print("[social-media-insights] ERROR: APIFY_TOKEN not found", file=sys.stderr)
+    sys.exit(1)
+
+import requests
+
+xquik_results = run_xquik_plan(apify_token, xquik_plan)
 
 def scrape_with_apify(url, platform):
     """Step 4: Scrape real post content using Apify"""
     try:
+        if platform == 'twitter' and xquik_plan['usesTweetScraper']:
+            return find_tweet_result(xquik_results['tweets'], url)
         if 'tiktok' in platform:
             actor_id = 'OtzYfK1ndEGdwWFKQ'
             input_data = {'startUrls': [{'url': url}], 'maxRequestsPerCrawl': 1}
@@ -178,24 +271,45 @@ for url in posts:
     apify_result = scrape_with_apify(url, platform)
 
     if apify_result:
-        text = apify_result.get('caption') or apify_result.get('description') or apify_result.get('text') or ''
-        author = apify_result.get('author') or apify_result.get('username') or 'unknown'
-        likes = apify_result.get('likesCount') or apify_result.get('likes') or 0
-        comments = apify_result.get('commentsCount') or apify_result.get('comments') or 0
+        if platform == "twitter" and xquik_plan["usesTweetScraper"]:
+            normalized = normalize_tweet_result(apify_result)
+            text = normalized["text"]
+            author = normalized["author"]
+            likes = normalized["likes"]
+            comments = normalized["comments"]
+            shares = normalized["shares"]
+            views = normalized["views"]
+        else:
+            text = apify_result.get('caption') or apify_result.get('description') or apify_result.get('text') or ''
+            author = apify_result.get('author') or apify_result.get('username') or 'unknown'
+            likes = apify_result.get('likesCount') or apify_result.get('likes') or 0
+            comments = apify_result.get('commentsCount') or apify_result.get('comments') or 0
+            shares = 0
+            views = 0
     else:
         text = f"Unable to scrape {platform} content"
         author = 'unknown'
         likes = 0
         comments = 0
+        shares = 0
+        views = 0
 
     extracted_posts.append({
         "url": url,
         "platform": platform,
+        "source_actor": TWEET_ACTOR_URL
+            if platform == "twitter" and xquik_plan["usesTweetScraper"]
+            else "existing-apify-route",
         "extracted_at": datetime.utcnow().isoformat() + "Z",
         "content": {
             "text": text[:500] if text else "",
             "author": {"handle": str(author)[:100]},
-            "engagement": {"likes": likes, "comments": comments, "shares": 0, "views": 0}
+            "engagement": {
+                "likes": likes,
+                "comments": comments,
+                "shares": shares,
+                "views": views
+            }
         }
     })
 
@@ -301,7 +415,7 @@ print(f"[social-media-insights] STAGE 6: Output (steps 16-17)")
 final_output = {
     "test_id": int(datetime.utcnow().timestamp()),
     "timestamp": datetime.utcnow().isoformat() + "Z",
-    "pipeline_version": "3.0-real-apify-integration",
+    "pipeline_version": "3.1-xquik-actor-routes",
     "steps_completed": 17,
     "completion": {
         "stages": 6,
@@ -310,6 +424,7 @@ final_output = {
     },
     "posts_processed": len(extracted_posts),
     "extracted_posts": extracted_posts,
+    "audience_profiles": xquik_results["audienceProfiles"],
     "analysis": analysis_results,
     "context_matching": relevance_matches,
     "recommendations": recommendations,
@@ -318,6 +433,10 @@ final_output = {
         "avg_sentiment_score": round(sum(a['sentiment']['score'] for a in analysis_results) / max(len(analysis_results), 1), 2),
         "avg_topic_relevance": round(sum(r['applicability_score'] for r in relevance_matches) / max(len(relevance_matches), 1), 2),
         "recommendations_generated": len(recommendations),
+        "audience_profiles_collected": sum(
+            len(request["records"])
+            for request in xquik_results["audienceProfiles"]
+        ),
         "agent_recommendations_ready": True,
         "apify_integration": "ACTIVE",
         "next_steps": [
@@ -347,11 +466,19 @@ print("  Stage 5: Recommendations (steps 13-15) ✓")
 print("  Stage 6: Output (steps 16-17) ✓")
 print("-" * 70)
 print(f"Posts processed: {len(extracted_posts)}")
+print(
+    "Audience profiles collected: "
+    f"{final_output['summary']['audience_profiles_collected']}"
+)
 print(f"Recommendations generated: {len(recommendations)}")
 print(f"Apify integration: ACTIVE")
 print(f"Agent ready to consume output: {final_output['summary']['agent_recommendations_ready']}")
 print("="*70 + "\n")
 
 PROCESS_ALL
+
+if [[ "$PLAN_ONLY" == "1" ]]; then
+  exit 0
+fi
 
 echo "[social-media-insights] Pipeline complete with real Apify scraping. Production ready."

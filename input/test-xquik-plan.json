@@ -1,0 +1,22 @@
+{
+  "test_name": "social-media-insights-xquik-plan",
+  "posts": [
+    "https://x.com/example/status/1234567890123456789"
+  ],
+  "xquik": {
+    "useTweetScraper": true,
+    "maxTotalChargeUsdPerRun": 0.5,
+    "audienceRequests": [
+      {
+        "twitterHandles": [
+          "example"
+        ],
+        "relation": "followers",
+        "maxItems": 10,
+        "outputMode": "compact",
+        "includeTargetMetadata": true,
+        "dedupeMode": "none"
+      }
+    ]
+  }
+}
