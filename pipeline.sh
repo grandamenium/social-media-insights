@@ -87,6 +87,7 @@ from xquik_actors import (  # noqa: E402
     XquikConfigError,
     build_xquik_plan,
     find_tweet_result,
+    normalize_tweet_result,
     run_xquik_plan,
 )
 
@@ -270,15 +271,28 @@ for url in posts:
     apify_result = scrape_with_apify(url, platform)
 
     if apify_result:
-        text = apify_result.get('caption') or apify_result.get('description') or apify_result.get('text') or ''
-        author = apify_result.get('author') or apify_result.get('username') or 'unknown'
-        likes = apify_result.get('likesCount') or apify_result.get('likes') or 0
-        comments = apify_result.get('commentsCount') or apify_result.get('comments') or 0
+        if platform == "twitter" and xquik_plan["usesTweetScraper"]:
+            normalized = normalize_tweet_result(apify_result)
+            text = normalized["text"]
+            author = normalized["author"]
+            likes = normalized["likes"]
+            comments = normalized["comments"]
+            shares = normalized["shares"]
+            views = normalized["views"]
+        else:
+            text = apify_result.get('caption') or apify_result.get('description') or apify_result.get('text') or ''
+            author = apify_result.get('author') or apify_result.get('username') or 'unknown'
+            likes = apify_result.get('likesCount') or apify_result.get('likes') or 0
+            comments = apify_result.get('commentsCount') or apify_result.get('comments') or 0
+            shares = 0
+            views = 0
     else:
         text = f"Unable to scrape {platform} content"
         author = 'unknown'
         likes = 0
         comments = 0
+        shares = 0
+        views = 0
 
     extracted_posts.append({
         "url": url,
@@ -290,7 +304,12 @@ for url in posts:
         "content": {
             "text": text[:500] if text else "",
             "author": {"handle": str(author)[:100]},
-            "engagement": {"likes": likes, "comments": comments, "shares": 0, "views": 0}
+            "engagement": {
+                "likes": likes,
+                "comments": comments,
+                "shares": shares,
+                "views": views
+            }
         }
     })
 

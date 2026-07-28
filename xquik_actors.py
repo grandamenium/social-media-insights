@@ -230,6 +230,59 @@ def find_tweet_result(items: Sequence[Mapping[str, Any]], url: str) -> Mapping[s
     return None
 
 
+def _numeric_field(item: Mapping[str, Any], *fields: str) -> int | float:
+    for field in fields:
+        value = item.get(field)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return value
+    return 0
+
+
+def normalize_tweet_result(item: Mapping[str, Any]) -> dict[str, Any]:
+    """Map the current nested Xquik tweet schema to the pipeline post shape."""
+    author = item.get("author")
+    if isinstance(author, Mapping):
+        author_handle = next(
+            (
+                value
+                for field in ("username", "handle", "screenName", "screen_name")
+                if isinstance((value := author.get(field)), str) and value
+            ),
+            "unknown",
+        )
+    elif isinstance(author, str) and author:
+        author_handle = author
+    else:
+        author_handle = next(
+            (
+                value
+                for field in ("authorUsername", "username")
+                if isinstance((value := item.get(field)), str) and value
+            ),
+            "unknown",
+        )
+
+    text = item.get("text")
+    return {
+        "text": text if isinstance(text, str) else "",
+        "author": author_handle,
+        "likes": _numeric_field(item, "likeCount", "likesCount", "likes"),
+        "comments": _numeric_field(
+            item,
+            "replyCount",
+            "commentsCount",
+            "comments",
+        ),
+        "shares": _numeric_field(
+            item,
+            "retweetCount",
+            "sharesCount",
+            "shares",
+        ),
+        "views": _numeric_field(item, "viewCount", "viewsCount", "views"),
+    }
+
+
 def _request_json(response: Any, action: str) -> dict[str, Any]:
     if not response.ok:
         raise RuntimeError(f"Apify {action} failed with status {response.status_code}")
@@ -237,6 +290,42 @@ def _request_json(response: Any, action: str) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise RuntimeError(f"Apify {action} returned an invalid response")
     return payload
+
+
+def _download_dataset(
+    dataset_id: str,
+    max_items: int,
+    headers: Mapping[str, str],
+    http_client: Any,
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    offset = 0
+
+    while len(items) < max_items:
+        page_limit = min(1000, max_items - len(items))
+        items_response = http_client.get(
+            f"https://api.apify.com/v2/datasets/{dataset_id}/items",
+            params={
+                "format": "json",
+                "limit": page_limit,
+                "offset": offset,
+            },
+            headers=headers,
+            timeout=30,
+        )
+        page = items_response.json() if items_response.ok else None
+        if not isinstance(page, list):
+            raise RuntimeError(
+                f"Apify dataset download failed with status {items_response.status_code}"
+            )
+        if any(not isinstance(item, Mapping) for item in page):
+            raise RuntimeError("Apify dataset contains a non-object item")
+        items.extend(dict(item) for item in page[:page_limit])
+        if len(page) < page_limit:
+            break
+        offset += page_limit
+
+    return items
 
 
 def _run_actor(
@@ -278,25 +367,46 @@ def _run_actor(
             dataset_id = status_data.get("defaultDatasetId")
             if not dataset_id:
                 raise RuntimeError("Apify run returned no dataset ID")
-            items_response = http_client.get(
-                f"https://api.apify.com/v2/datasets/{dataset_id}/items",
-                params={"clean": "true", "format": "json"},
-                headers=headers,
-                timeout=30,
+            return _download_dataset(
+                dataset_id,
+                int(actor_run["input"]["maxItems"]),
+                headers,
+                http_client,
             )
-            items = items_response.json() if items_response.ok else None
-            if not isinstance(items, list):
-                raise RuntimeError(
-                    f"Apify dataset download failed with status {items_response.status_code}"
-                )
-            if any(not isinstance(item, Mapping) for item in items):
-                raise RuntimeError("Apify dataset contains a non-object item")
-            return [dict(item) for item in items]
         if status in {"FAILED", "ABORTED", "TIMED-OUT"}:
-            raise RuntimeError(f"Apify Actor run ended with status {status}")
+            raise RuntimeError(f"Apify Actor run {run_id} ended with status {status}")
         sleep_fn(1)
 
-    raise RuntimeError("Apify Actor run did not finish before the poll limit")
+    abort_response = http_client.post(
+        f"https://api.apify.com/v2/actor-runs/{run_id}/abort",
+        headers=headers,
+        timeout=30,
+    )
+    if not abort_response.ok:
+        raise RuntimeError(
+            f"Apify Actor run {run_id} exceeded the poll limit and abort failed "
+            f"with status {abort_response.status_code}; inspect it before retrying"
+        )
+    abort_data = _request_json(abort_response, "run abort").get("data", {})
+    abort_status = abort_data.get("status")
+    if abort_status == "SUCCEEDED":
+        dataset_id = abort_data.get("defaultDatasetId")
+        if not dataset_id:
+            raise RuntimeError(f"Apify Actor run {run_id} returned no dataset ID")
+        return _download_dataset(
+            dataset_id,
+            int(actor_run["input"]["maxItems"]),
+            headers,
+            http_client,
+        )
+    if abort_status != "ABORTED":
+        raise RuntimeError(
+            f"Apify Actor run {run_id} exceeded the poll limit; abort returned "
+            f"{abort_status or 'an unknown status'}. Inspect it before retrying"
+        )
+    raise RuntimeError(
+        f"Apify Actor run {run_id} was aborted after {poll_attempts} poll attempts"
+    )
 
 
 def run_xquik_plan(
